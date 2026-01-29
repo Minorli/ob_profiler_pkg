@@ -1,0 +1,190 @@
+-- 2. 通过 DBMS_PROFILER 系统包来观测测过执行信息
+-- 使用dbms去看，启动系统包
+call DBMS_PROFILER.start_profiler(run_comment => 'test1_jinchuan0917' || SYSDATE);
+
+-- 执行存过
+-- 【此处执行你需要分析的存储过程，例如：exec your_procedure;】
+-- 【略】
+
+call DBMS_PROFILER.stop_profiler();
+
+-- -- 关闭系统包
+-- 查上面的表是需要获取本次任务的 runid 然后使用这个runid值去查下面的表
+SELECT * FROM PLSQL_PROFILER_RUNS where run_comment like 'test1_jinchuan0917%';
+
+-- -- 查看包与行号消耗的对应执行情况
+select 
+  a.runid,
+  a.unit_number,
+  a.unit_type, 
+  a.unit_name, 
+  b.line#, 
+  b.total_occur, 
+  b.total_time/1000000 as total_time_ms, 
+  round(b.total_time/1000000000, 2) as total_time_s, 
+  b.min_time as min_time_ns, 
+  b.max_time as max_time_ns
+from 
+  PLSQL_PROFILER_UNITS a, 
+  plsql_profiler_data b
+where 
+  a.runid = b.runid 
+  and a.unit_number = b.unit_number 
+  and a.runid = 10 -- 【注意】这里需要填写上面查到的 runid 值
+order by 
+  total_time_ms desc 
+fetch first 
+  100 rows only;
+
+
+
+CREATE OR REPLACE PACKAGE split_dba_source AS
+    TYPE TY_C2R_F_1 is RECORD(
+        owner varchar2(128), name varchar2(128), type varchar2(12),
+        line_number number, text varchar2(32767));
+    TYPE TY_C2R_F_2 IS TABLE OF TY_C2R_F_1;
+
+    -- 注意：原图此处拼写为 pacakage_split_rows
+    function pacakage_split_rows(
+        in_owner varchar2,
+        in_name  varchar2,
+        in_type  varchar2) return TY_C2R_F_2;
+
+    procedure get_profile_source_content(
+        v_table_target  varchar2, v_table_profile varchar2, v_runid number);
+END;
+/
+
+
+
+
+CREATE OR REPLACE PACKAGE BODY split_dba_source AS
+    function pacakage_split_rows(
+        in_owner varchar2,
+        in_name  varchar2,
+        in_type  varchar2) return TY_C2R_F_2 IS
+
+        result TY_C2R_F_2 := TY_C2R_F_2();
+        v_source CLOB;      -- 输入的字符串
+        v_source_part CLOB; -- 输入的字符串中间结果
+        v_cut_char number;
+        v_all_char number;
+        v_current_line number := 1; -- 输出起始行号
+        v_l_mark_1 number := 1;     -- 外层循环标志物
+        v_loop_cnt number;
+        v_loop_max number;
+        v_first_newline_pos number; -- 第一个换行符位置
+    begin
+        -- 注意：此处逻辑假设 DBA_SOURCE 返回的是整个 CLOB 或代码逻辑比较特殊
+        SELECT TEXT INTO V_SOURCE
+        FROM DUAL 
+        LEFT JOIN 
+            (SELECT TEXT 
+             FROM DBA_SOURCE 
+             WHERE 
+                OWNER = IN_OWNER 
+                AND NAME = IN_NAME 
+                AND TYPE = IN_TYPE 
+                AND ROWNUM = 1) 
+        ON 1 = 1;
+
+        IF v_source is null 
+            then v_l_mark_1 := 0;
+            result.extend();
+            -- 这里的提示信息很有趣
+            result(result.count) := TY_C2R_F_1(in_owner, in_name, in_type, 0, '主人请不要传入NULL');
+        END IF;
+
+        v_cut_char := 15000;
+        -- 确保末尾有换行符，方便处理
+        IF SUBSTR(v_source, -1) != CHR(10)
+            THEN v_source := v_source || CHR(10);
+        END IF;
+
+        WHILE v_l_mark_1 = 1 LOOP
+            v_all_char := LENGTH(v_source);
+            IF v_all_char <= v_cut_char
+            THEN
+                v_source_part := v_source;
+                v_l_mark_1 := 0;
+            ELSE
+                v_source_part := SUBSTR(v_source, 1, v_cut_char);
+                v_source      := SUBSTR(v_source, v_cut_char + 1);
+                v_first_newline_pos := INSTR(v_source, CHR(10));
+                -- 补全截断的那一行
+                v_source_part := v_source_part || SUBSTR(v_source, 1, v_first_newline_pos);
+                v_source      := SUBSTR(v_source, v_first_newline_pos + 1);
+            END IF;
+
+            v_loop_cnt := 1;
+            v_loop_max := REGEXP_COUNT(v_source_part, CHR(10));
+            
+            WHILE v_loop_cnt <= v_loop_max LOOP
+                v_first_newline_pos := INSTR(v_source_part, CHR(10));
+                result.extend();
+                -- 提取当前行内容
+                result(result.count) := TY_C2R_F_1(in_owner, in_name, in_type, v_current_line, SUBSTR(v_source_part, 1, v_first_newline_pos - 1));
+                v_source_part := SUBSTR(v_source_part, v_first_newline_pos + 1);
+                v_current_line := v_current_line + 1;
+                v_loop_cnt := v_loop_cnt + 1;
+            END LOOP;
+        END LOOP;
+        return result;
+    end;
+
+    procedure get_profile_source_content(v_table_target varchar2, v_table_profile varchar2, v_runid number) is
+        TYPE cur_type IS REF CURSOR;
+        c cur_type;
+        v_sql VARCHAR2(4000);
+        v_owner VARCHAR2(128);
+        v_name VARCHAR2(128);
+        v_type VARCHAR2(12);
+    begin
+        -- 动态 SQL 拼接，注意这里的硬编码 ID 过滤
+        v_sql := 
+            'SELECT owner, name, type 
+             FROM all_source 
+             WHERE (owner, name, type) IN (
+                SELECT owner, object_name, object_type FROM dba_objects WHERE object_id IN (
+                    SELECT UNIT_NUMBER FROM ' || v_table_profile || ' WHERE runid = :runid and UNIT_NUMBER < 1615811))';
+        
+        OPEN c FOR v_sql USING v_runid;
+        LOOP
+            FETCH c INTO v_owner, v_name, v_type;
+            EXIT WHEN c%NOTFOUND;
+            v_sql := 'INSERT INTO ' || v_table_target || ' SELECT * FROM TABLE(SPLIT_DBA_SOURCE.PACAKAGE_SPLIT_ROWS(:v_owner, :v_name, :v_type))';
+            EXECUTE IMMEDIATE v_sql USING v_owner, v_name, v_type;
+        END LOOP;
+        CLOSE c;
+        COMMIT;
+    end;
+END;
+/
+
+
+
+-- 1. 看单个
+SELECT * FROM TABLE(SYS.SPLIT_DBA_SOURCE.PACAKAGE_SPLIT_ROWS('V_OWNER', 'V_NAME', 'V_TYPE'));
+
+-- 2. 建个表，插入profile文件里涉及的所有内容
+-- 注意：WHERE 1=2 是为了只复制表结构
+CREATE TABLE TEST_YOUR_TABLE AS SELECT * FROM TABLE(SYS.SPLIT_DBA_SOURCE.PACAKAGE_SPLIT_ROWS('V_OWNER', 'V_NAME', 'V_TYPE')) WHERE 1 = 2;
+
+-- 注意下面第一个参数是你新建的表名称，第二个是PROFILER表的名称，第三个是RUN ID
+CALL split_dba_source.GET_PROFILE_SOURCE_CONTENT('SYS.TEST_YOUR_TABLE', 'SYS.PLSQL_PROFILER_UNITS', 1);
+
+-- =========================================================
+-- 保险行业规模测试包 (生成 + 部署 + Profiling)
+-- =========================================================
+-- 1) 生成大包（默认约 2.6~3 万行）
+--    可调参数：proc-count / lines-per-proc / type-count / param-count
+--    示例：更接近生产规模
+--    python insurance_pkg_generator.py --proc-count 120 --lines-per-proc 220 --type-count 40 --param-count 20 --out insurance_workload_pkg.sql
+
+-- 2) 通过 obclient 部署到 OceanBase
+--    python deploy_insurance_pkg.py --sql insurance_workload_pkg.sql
+
+-- 3) 执行 profiling
+--    python profiler_tool.py --target OCEANBASE --run "exec insurance_workload_pkg.run_profile_workload"
+--    或者指定次数/模式（慢行测试可用 filler 模式）
+--    exec insurance_workload_pkg.run_profile_workload(p_iterations=>3, p_filler_mode=>1, p_sleep_seconds=>0.2);
